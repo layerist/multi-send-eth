@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Reliable EVM native-coin batch sender v5.
+Reliable EVM native-coin batch sender v6.
 
 Design goals:
 - one payment is never silently re-sent with a new nonce after broadcasting;
@@ -34,6 +34,8 @@ import logging
 import math
 import os
 import random
+import re
+import tempfile
 import signal
 import threading
 import time
@@ -47,6 +49,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from web3 import Web3
+from eth_account import Account
 from web3.exceptions import TransactionNotFound
 from web3.providers.rpc import HTTPProvider
 
@@ -124,45 +127,49 @@ class Config:
             "max_fee_cap_gwei", "gas_safety_multiplier",
         ):
             if not getattr(self, name).is_finite():
-                raise ValueError(f"{name.upper()} must be finite")
+                raise SafeError(f"{name.upper()} must be finite")
         for name in ("receipt_timeout", "receipt_poll", "final_pending_wait", "rpc_timeout"):
             if not math.isfinite(getattr(self, name)):
-                raise ValueError(f"{name.upper()} must be finite")
+                raise SafeError(f"{name.upper()} must be finite")
         if self.chain_id <= 0:
-            raise ValueError("CHAIN_ID must be positive")
+            raise SafeError("CHAIN_ID must be positive")
         if self.max_workers <= 0:
-            raise ValueError("MAX_WORKERS must be positive")
+            raise SafeError("MAX_WORKERS must be positive")
         if self.max_replacements < 0:
-            raise ValueError("MAX_REPLACEMENTS cannot be negative")
+            raise SafeError("MAX_REPLACEMENTS cannot be negative")
         if self.broadcast_retries <= 0:
-            raise ValueError("BROADCAST_RETRIES must be positive")
+            raise SafeError("BROADCAST_RETRIES must be positive")
         if self.replacement_bump_percent < 10:
-            raise ValueError("REPLACEMENT_BUMP_PERCENT should be at least 10")
+            raise SafeError("REPLACEMENT_BUMP_PERCENT should be at least 10")
         if self.min_bump_gwei <= 0:
-            raise ValueError("MIN_BUMP_GWEI must be positive")
+            raise SafeError("MIN_BUMP_GWEI must be positive")
         if self.priority_fee_gwei < 0:
-            raise ValueError("PRIORITY_FEE_GWEI cannot be negative")
+            raise SafeError("PRIORITY_FEE_GWEI cannot be negative")
         if self.max_fee_multiplier < 1:
-            raise ValueError("MAX_FEE_MULTIPLIER must be >= 1")
+            raise SafeError("MAX_FEE_MULTIPLIER must be >= 1")
         if self.max_fee_cap_gwei <= 0:
-            raise ValueError("MAX_FEE_CAP_GWEI must be positive")
+            raise SafeError("MAX_FEE_CAP_GWEI must be positive")
         if self.gas_safety_multiplier < 1:
-            raise ValueError("GAS_SAFETY_MULTIPLIER must be >= 1")
+            raise SafeError("GAS_SAFETY_MULTIPLIER must be >= 1")
         if self.receipt_timeout <= 0 or self.receipt_poll <= 0:
-            raise ValueError("receipt timeout/poll values must be positive")
+            raise SafeError("receipt timeout/poll values must be positive")
         if self.confirmations <= 0:
-            raise ValueError("CONFIRMATIONS must be positive")
+            raise SafeError("CONFIRMATIONS must be positive")
         if self.final_pending_wait < 0:
-            raise ValueError("FINAL_PENDING_WAIT cannot be negative")
+            raise SafeError("FINAL_PENDING_WAIT cannot be negative")
         if self.rpc_timeout <= 0 or self.rpc_retries < 0:
-            raise ValueError("RPC_TIMEOUT must be positive and RPC_RETRIES cannot be negative")
+            raise SafeError("RPC_TIMEOUT must be positive and RPC_RETRIES cannot be negative")
         if self.session_pool_size <= 0:
-            raise ValueError("SESSION_POOL_SIZE must be positive")
+            raise SafeError("SESSION_POOL_SIZE must be positive")
         if self.gas_limit_fallback < 21_000:
-            raise ValueError("GAS_LIMIT_FALLBACK must be at least 21000")
-        paths = [Path(self.wallets_file).resolve(), Path(self.journal_file).resolve(), Path(self.summary_file).resolve()]
-        if len(set(paths)) != len(paths):
-            raise ValueError("WALLETS_FILE, JOURNAL_FILE and SUMMARY_FILE must be different files")
+            raise SafeError("GAS_LIMIT_FALLBACK must be at least 21000")
+        journal = Path(self.journal_file).resolve()
+        paths = [Path(self.wallets_file).resolve(), journal, Path(self.summary_file).resolve(),
+                 journal.with_name(journal.name + ".lock").resolve()]
+        for index, path in enumerate(paths):
+            for previous in paths[:index]:
+                if path == previous or (path.exists() and previous.exists() and path.samefile(previous)):
+                    raise SafeError("Wallet, journal, summary and journal lock must be different files")
 
 
 CONFIG = Config()
@@ -177,6 +184,29 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
 )
 logger = logging.getLogger("evm_sender")
+# RPC debug logs can contain credentials, signed payloads and request URLs.
+for library in ("web3", "urllib3", "requests", "eth_account"):
+    logging.getLogger(library).setLevel(logging.WARNING)
+
+
+class JournalError(RuntimeError):
+    """Persistence failed: no further broadcasts should be initiated."""
+
+
+class SafeError(RuntimeError):
+    """An application-generated error safe to include in logs and outcomes."""
+
+
+def error_description(exc: Exception) -> str:
+    # Never persist arbitrary RPC/signing exceptions; they may echo secrets.
+    if isinstance(exc, (SafeError, JournalError)):
+        return str(exc)
+    message = str(exc).lower()
+    for phrase in ("nonce too low", "insufficient funds", "replacement transaction underpriced",
+                   "execution reverted", "rate limit", "too many requests"):
+        if phrase in message:
+            return f"{type(exc).__name__}: {phrase}"
+    return type(exc).__name__
 
 STOP = threading.Event()
 JOURNAL_LOCK = threading.Lock()
@@ -278,8 +308,10 @@ def raw_transaction(signed_tx: Any) -> bytes:
 
 
 def normalize_tx_hash(tx_hash: Any) -> str:
-    value = Web3.to_hex(tx_hash)
-    return value if value.startswith("0x") else f"0x{value}"
+    value = tx_hash if isinstance(tx_hash, str) else Web3.to_hex(tx_hash)
+    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{64}", value):
+        raise ValueError("Invalid transaction or block hash")
+    return "0x" + value.removeprefix("0x").removeprefix("0X").lower()
 
 
 def gwei_to_wei(value: Decimal) -> int:
@@ -325,7 +357,7 @@ def get_rpc_url(config: Config) -> str:
         return config.rpc_url
     if config.infura_project_id:
         return f"https://{config.network}.infura.io/v3/{config.infura_project_id}"
-    raise RuntimeError("Set RPC_URL or INFURA_PROJECT_ID")
+    raise SafeError("Set RPC_URL or INFURA_PROJECT_ID")
 
 
 def create_session(config: Config) -> requests.Session:
@@ -369,24 +401,26 @@ def make_provider(config: Config, session: requests.Session) -> HTTPProvider:
 
 def web3(config: Config) -> Web3:
     client = getattr(THREAD_LOCAL, "web3", None)
-    if client is not None:
+    if client is not None and getattr(THREAD_LOCAL, "config", None) == config:
         return client
-
+    old_session = getattr(THREAD_LOCAL, "session", None)
+    if old_session is not None:
+        old_session.close()
+    THREAD_LOCAL.web3 = None
+    THREAD_LOCAL.session = None
     session = create_session(config)
-    client = Web3(make_provider(config, session))
-    if not client.is_connected():
+    try:
+        client = Web3(make_provider(config, session))
+        # eth_chainId itself verifies connectivity without an extra web3_clientVersion request.
+        actual_chain_id = int(client.eth.chain_id)
+        if actual_chain_id != config.chain_id:
+            raise SafeError(f"Wrong chain connected: expected={config.chain_id}, got={actual_chain_id}")
+    except BaseException:
         session.close()
-        raise ConnectionError("Unable to connect to RPC")
-
-    actual_chain_id = int(client.eth.chain_id)
-    if actual_chain_id != config.chain_id:
-        session.close()
-        raise RuntimeError(
-            f"Wrong chain connected: expected={config.chain_id}, got={actual_chain_id}"
-        )
-
+        raise
     THREAD_LOCAL.session = session
     THREAD_LOCAL.web3 = client
+    THREAD_LOCAL.config = config
     return client
 
 
@@ -427,7 +461,7 @@ def journal_run_lock(journal_path: Path) -> Iterable[None]:
             try:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError as exc:
-                raise RuntimeError(f"Journal is already in use: {journal_path}") from exc
+                raise SafeError(f"Journal is already in use: {journal_path}") from exc
             try:
                 yield
             finally:
@@ -439,22 +473,50 @@ def journal_run_lock(journal_path: Path) -> Iterable[None]:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
-                raise RuntimeError(f"Journal is already in use: {journal_path}") from exc
+                raise SafeError(f"Journal is already in use: {journal_path}") from exc
             try:
                 yield
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(jsonable(dict(record)), ensure_ascii=False, separators=(",", ":"))
-    with JOURNAL_LOCK:
-        with path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+    try:
+        line = json.dumps(jsonable(dict(record)), ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        with JOURNAL_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            new_file = not path.exists()
+            with path.open("a+b") as fh:
+                # A complete last record without a newline is legal JSONL. A partial
+                # record is rejected by resume loading before any real send.
+                if fh.seek(0, os.SEEK_END):
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        fh.write(b"\n")
+                fh.write((line + "\n").encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            if new_file:
+                fsync_directory(path.parent)
+    except Exception as exc:
+        STOP.set()
+        raise JournalError("Journal write failed; broadcasts stopped") from exc
+
+
+def persist_outcome(config: Config, outcome: Outcome) -> None:
+    if not config.dry_run:
+        append_jsonl(Path(config.journal_file),
+                     {"record_type": "outcome", "chain_id": config.chain_id, **asdict(outcome)})
 
 
 def load_resume_index(path: Path) -> dict[str, ResumeInfo]:
@@ -476,13 +538,15 @@ def load_resume_index(path: Path) -> dict[str, ResumeInfo]:
                 item = json.loads(line)
             except json.JSONDecodeError as exc:
                 # Skipping a damaged payment record can cause a duplicate on resume.
-                raise ValueError(f"Invalid JSON in journal line {line_no}; inspect before resuming") from exc
+                raise SafeError(f"Invalid JSON in journal line {line_no}; inspect before resuming") from exc
             if not isinstance(item, dict):
-                raise ValueError(f"Invalid journal record at line {line_no}: expected object")
+                raise SafeError(f"Invalid journal record at line {line_no}: expected object")
 
+            if item.get("state") == "dry_run":
+                continue  # Older versions wrote simulations into the live journal.
             payment_id = item.get("payment_id")
             if not payment_id:
-                raise ValueError(f"Journal record at line {line_no} has no payment_id")
+                raise SafeError(f"Journal record at line {line_no} has no payment_id")
             payment_id = str(payment_id)
             bucket = grouped.setdefault(
                 payment_id,
@@ -500,15 +564,15 @@ def load_resume_index(path: Path) -> dict[str, ResumeInfo]:
             # existing payment. The previous behavior trusted the last value,
             # potentially treating a mixed/corrupt journal as safely completed.
             if item.get("chain_id") is None:
-                raise ValueError(f"Journal record at line {line_no} has no chain_id")
+                raise SafeError(f"Journal record at line {line_no} has no chain_id")
             try:
                 chain_id = int(item["chain_id"])
             except (ValueError, TypeError, OverflowError) as exc:
-                raise ValueError(f"Invalid chain_id in journal line {line_no}") from exc
+                raise SafeError(f"Invalid chain_id in journal line {line_no}") from exc
             if chain_id <= 0:
-                raise ValueError(f"Invalid chain_id in journal line {line_no}")
+                raise SafeError(f"Invalid chain_id in journal line {line_no}")
             if bucket["chain_id"] is not None and bucket["chain_id"] != chain_id:
-                raise ValueError(f"Conflicting chain_id for payment {payment_id!r} at line {line_no}")
+                raise SafeError(f"Conflicting chain_id for payment {payment_id!r} at line {line_no}")
             bucket["chain_id"] = chain_id
 
             for key in ("from_address", "to_address", "value_wei"):
@@ -519,32 +583,55 @@ def load_resume_index(path: Path) -> dict[str, ResumeInfo]:
                     try:
                         value = int(value)
                     except (ValueError, TypeError, OverflowError) as exc:
-                        raise ValueError(f"Invalid value_wei at journal line {line_no}") from exc
+                        raise SafeError(f"Invalid value_wei at journal line {line_no}") from exc
                     if value < 0:
-                        raise ValueError(f"Invalid value_wei at journal line {line_no}")
+                        raise SafeError(f"Invalid value_wei at journal line {line_no}")
                 else:
                     value = str(value).lower()
                 if bucket[key] is not None and bucket[key] != value:
-                    raise ValueError(f"Conflicting {key} for payment {payment_id!r} at line {line_no}")
+                    raise SafeError(f"Conflicting {key} for payment {payment_id!r} at line {line_no}")
                 bucket[key] = value
-            bucket["last"] = item
+            state = item.get("state")
+            if state not in {"signed", "broadcast", "confirmed", "reverted", "failed", "stopped", "pending", "unknown"}:
+                raise SafeError(f"Invalid state in journal line {line_no}")
+            previous = bucket["last_with_nonce"] or bucket["last"]
             nonce_value = item.get("nonce")
+            if previous and previous.get("state") == "confirmed":
+                if nonce_value is not None and (state != "confirmed" or nonce_value != previous.get("nonce")):
+                    raise SafeError(f"Conflicting record after confirmation at journal line {line_no}")
+                continue
+            if previous and previous.get("nonce") is not None and nonce_value is not None:
+                previous_nonce = int(previous["nonce"])
+                if int(nonce_value) != previous_nonce:
+                    previous_hashes = bucket["by_nonce"].get(previous_nonce, {}).get("hashes", [])
+                    if previous.get("state") in {"signed", "broadcast", "pending", "unknown"} or (
+                        previous_hashes and previous.get("state") != "reverted"
+                    ):
+                        raise SafeError(f"Unresolved payment changed nonce at journal line {line_no}")
+            # A shutdown record with no nonce cannot erase an earlier unknown
+            # attempt, even when that attempt itself had no recoverable nonce.
+            if nonce_value is None and state == "stopped" and bucket["last"] is not None:
+                continue
+            bucket["last"] = item
             if nonce_value is not None:
                 nonce = int(nonce_value)
                 if nonce < 0:
-                    raise ValueError(f"Invalid nonce in journal line {line_no}")
+                    raise SafeError(f"Invalid nonce in journal line {line_no}")
                 bucket["last_with_nonce"] = item
                 nonce_bucket = bucket["by_nonce"].setdefault(
                     nonce,
                     {"hashes": [], "last_fees": None, "last_replacement_index": -1, "last_gas": None},
                 )
-                tx_hash = item.get("tx_hash") or item.get("expected_hash")
-                if tx_hash and str(tx_hash) not in nonce_bucket["hashes"]:
-                    nonce_bucket["hashes"].append(str(tx_hash))
-                if isinstance(item.get("fees"), dict):
-                    nonce_bucket["last_fees"] = {
-                        str(k): int(v) for k, v in item["fees"].items()
-                    }
+                listed_hashes = item.get("tx_hashes", [])
+                if not isinstance(listed_hashes, (list, tuple)):
+                    raise SafeError(f"Invalid hash list at journal line {line_no}")
+                for tx_hash in [*listed_hashes, item.get("expected_hash"), item.get("tx_hash")]:
+                    if tx_hash is not None:
+                        normalized = normalize_tx_hash(tx_hash)
+                        if normalized not in nonce_bucket["hashes"]:
+                            nonce_bucket["hashes"].append(normalized)
+                if item.get("fees") is not None:
+                    nonce_bucket["last_fees"] = validate_fee_fields(item["fees"])
                 if item.get("replacement_index") is not None:
                     nonce_bucket["last_replacement_index"] = max(
                         int(nonce_bucket["last_replacement_index"]),
@@ -553,7 +640,7 @@ def load_resume_index(path: Path) -> dict[str, ResumeInfo]:
                 if item.get("gas") is not None:
                     gas = int(item["gas"])
                     if gas < 21_000:
-                        raise ValueError(f"Invalid gas limit in journal line {line_no}")
+                        raise SafeError(f"Invalid gas limit in journal line {line_no}")
                     nonce_bucket["last_gas"] = gas
 
     result: dict[str, ResumeInfo] = {}
@@ -598,8 +685,7 @@ def resume_class(info: ResumeInfo) -> str:
         return "completed"
     if info.last_state == "reverted":
         return "retryable"
-    # A simulation never settles a payment. It must not prevent the real send.
-    # If a dry run followed real signed attempts, those attempts are still unresolved.
+    # A signed or ambiguous attempt remains unresolved until a receipt settles it.
     if info.tx_hashes or info.last_state in {"signed", "broadcast", "pending", "unknown"}:
         return "unresolved"
     return "retryable"
@@ -645,22 +731,24 @@ def append_attempt_event(
 
 def atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with temp.open("w", encoding="utf-8", newline="\n") as fh:
-        json.dump(jsonable(dict(data)), fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(temp, path)
-    # Best effort: persist the directory entry too on POSIX filesystems.
+    temp: Optional[Path] = None
     try:
-        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=path.parent, prefix=f".{path.name}.",
+                                         suffix=".tmp", delete=False) as fh:
+            temp = Path(fh.name)
+            json.dump(jsonable(dict(data)), fh, ensure_ascii=True, indent=2, allow_nan=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp, path)
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except (AttributeError, OSError):
-        pass
+            fsync_directory(path.parent)
+        except OSError:
+            pass  # The journal is authoritative; this is only the summary.
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 # =============================================================================
@@ -670,45 +758,51 @@ def atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
 
 def parse_payment(item: Any, index: int, config: Config) -> Payment:
     if not isinstance(item, dict):
-        raise ValueError("item must be a JSON object")
+        raise SafeError("item must be a JSON object")
 
     required = ("from_address", "to_address", "private_key", "value")
     missing = [key for key in required if key not in item]
     if missing:
-        raise ValueError(f"missing fields: {', '.join(missing)}")
+        raise SafeError(f"missing fields: {', '.join(missing)}")
 
-    client = web3(config)
     try:
         from_address = Web3.to_checksum_address(str(item["from_address"]).strip())
         to_address = Web3.to_checksum_address(str(item["to_address"]).strip())
     except Exception as exc:
-        raise ValueError(f"invalid address: {exc}") from exc
+        raise SafeError("invalid address") from exc
 
     try:
         value_eth = Decimal(str(item["value"]).strip())
     except (InvalidOperation, ValueError) as exc:
-        raise ValueError(f"invalid value: {item.get('value')!r}") from exc
+        raise SafeError("invalid payment value") from exc
     if not value_eth.is_finite() or value_eth <= 0:
-        raise ValueError("value must be a finite positive number")
+        raise SafeError("value must be a finite positive number")
 
     # Convert exactly, without Decimal's default 28-digit arithmetic context
     # silently rounding very large or high-precision transfer amounts.
+    if value_eth.adjusted() > 59:
+        raise SafeError("value exceeds the maximum EVM uint256 amount")
+    if value_eth.adjusted() < -18:
+        raise SafeError("value is smaller than one wei")
     numerator, denominator = value_eth.as_integer_ratio()
     value_wei, remainder = divmod(numerator * 10**18, denominator)
     if remainder:
-        raise ValueError("value has more than 18 decimal places")
+        raise SafeError("value has more than 18 decimal places")
     if value_wei >= 2**256:
-        raise ValueError("value exceeds the maximum EVM uint256 amount")
+        raise SafeError("value exceeds the maximum EVM uint256 amount")
 
     private_key = str(item["private_key"]).strip()
     try:
-        account = client.eth.account.from_key(private_key)
+        account = Account.from_key(private_key)
     except Exception as exc:
-        raise ValueError("invalid private key") from exc
+        raise SafeError("invalid private key") from exc
     if account.address.lower() != from_address.lower():
-        raise ValueError("private key does not match from_address")
+        raise SafeError("private key does not match from_address")
 
-    external_id = str(item.get("id", "")).strip()
+    external = item.get("id")
+    if external is not None and not isinstance(external, (str, int)):
+        raise SafeError("id must be a string or integer")
+    external_id = str(external).strip() if external is not None else ""
     payment_id = external_id or payment_fingerprint(config.chain_id, from_address, to_address, value_wei)
 
     return Payment(
@@ -725,12 +819,12 @@ def parse_payment(item: Any, index: int, config: Config) -> Payment:
 def load_payments(config: Config) -> list[Payment]:
     path = Path(config.wallets_file)
     if not path.exists():
-        raise FileNotFoundError(f"Wallet file not found: {path}")
+        raise SafeError(f"Wallet file not found: {path}")
 
     with path.open("r", encoding="utf-8-sig") as fh:
         raw = json.load(fh, parse_float=Decimal)
     if not isinstance(raw, list):
-        raise ValueError("wallets file must contain a JSON list")
+        raise SafeError("wallets file must contain a JSON list")
 
     payments: list[Payment] = []
     errors = 0
@@ -739,7 +833,7 @@ def load_payments(config: Config) -> list[Payment]:
             payments.append(parse_payment(item, index, config))
         except Exception as exc:
             errors += 1
-            logger.error("Invalid payment index=%s: %s", index, exc)
+            logger.error("Invalid payment index=%s: %s", index, error_description(exc))
 
     duplicates: dict[str, list[int]] = {}
     for payment in payments:
@@ -748,12 +842,14 @@ def load_payments(config: Config) -> list[Payment]:
     if duplicate_groups:
         message = "; ".join(f"{pid[:12]}... at indexes {indexes}" for pid, indexes in duplicate_groups.items())
         if config.fail_on_duplicate_payment:
-            raise ValueError(f"Duplicate payment IDs detected: {message}")
+            raise SafeError(f"Duplicate payment IDs detected: {message}")
         logger.warning("Duplicate payment IDs detected; keeping first: %s", message)
         seen: set[str] = set()
         payments = [p for p in payments if not (p.payment_id in seen or seen.add(p.payment_id))]
 
     logger.info("Loaded %s valid payments (%s invalid)", len(payments), errors)
+    if errors:
+        raise SafeError(f"Input contains {errors} invalid payment(s); fix them before sending")
     return payments
 
 
@@ -766,10 +862,24 @@ def fee_cap_wei(config: Config) -> int:
     return gwei_to_wei(config.max_fee_cap_gwei)
 
 
+def validate_fee_fields(fees: Mapping[str, int]) -> dict[str, int]:
+    if not isinstance(fees, Mapping):
+        raise SafeError("Invalid fee fields")
+    keys = set(fees)
+    if keys not in ({"gasPrice"}, {"type", "maxPriorityFeePerGas", "maxFeePerGas"}):
+        raise SafeError("Invalid fee field names")
+    if any(type(value) is not int or not 0 <= value < 2**256 for value in fees.values()):
+        raise SafeError("Invalid fee field value")
+    if "type" in fees and (fees["type"] != 2 or fees["maxPriorityFeePerGas"] > fees["maxFeePerGas"]):
+        raise SafeError("Invalid EIP-1559 fees")
+    return dict(fees)
+
+
 def enforce_fee_cap(fees: Mapping[str, int], config: Config) -> None:
+    fees = validate_fee_fields(fees)
     effective = int(fees.get("maxFeePerGas", fees.get("gasPrice", 0)))
     if effective > fee_cap_wei(config):
-        raise RuntimeError(
+        raise SafeError(
             f"fee cap exceeded: proposed={Web3.from_wei(effective, 'gwei')} gwei, "
             f"cap={config.max_fee_cap_gwei} gwei"
         )
@@ -794,6 +904,7 @@ def initial_fees(client: Web3, config: Config) -> dict[str, int]:
 
 
 def bump_fees(client: Web3, previous: Mapping[str, int], config: Config) -> dict[str, int]:
+    previous = validate_fee_fields(previous)
     factor = Decimal(100 + config.replacement_bump_percent) / Decimal(100)
     minimum_bump = gwei_to_wei(config.min_bump_gwei)
 
@@ -827,8 +938,8 @@ def estimate_gas(client: Web3, tx: Mapping[str, Any], config: Config) -> int:
         estimated = int(client.eth.estimate_gas(dict(tx)))
     except Exception as exc:
         if not config.allow_gas_fallback:
-            raise RuntimeError(f"gas estimation failed: {exc}") from exc
-        logger.warning("Gas estimation failed; using fallback=%s: %s", config.gas_limit_fallback, exc)
+            raise SafeError(f"gas estimation failed: {error_description(exc)}") from exc
+        logger.warning("Gas estimation failed; using fallback=%s: %s", config.gas_limit_fallback, error_description(exc))
         estimated = config.gas_limit_fallback
 
     return max(21_000, ceil_decimal(Decimal(estimated) * config.gas_safety_multiplier))
@@ -842,6 +953,7 @@ def build_transaction(
     config: Config,
     gas_limit: Optional[int] = None,
 ) -> dict[str, Any]:
+    enforce_fee_cap(fees, config)
     tx: dict[str, Any] = {
         "chainId": config.chain_id,
         "nonce": nonce,
@@ -875,7 +987,23 @@ def get_receipt(client: Web3, tx_hash: str) -> Optional[dict[str, Any]]:
 
 
 def receipt_confirmations(client: Web3, receipt: Mapping[str, Any]) -> int:
-    return int(client.eth.block_number) - int(receipt["blockNumber"]) + 1
+    number = int(receipt["blockNumber"])
+    count = int(client.eth.block_number) - number + 1
+    if count <= 0:
+        return 0
+    canonical = client.eth.get_block(number)
+    if normalize_tx_hash(canonical["hash"]) != normalize_tx_hash(receipt["blockHash"]):
+        return 0
+    return count
+
+
+def receipt_is_settled(client: Web3, tx_hash: str, receipt: Mapping[str, Any], config: Config) -> bool:
+    if normalize_tx_hash(receipt["transactionHash"]) != normalize_tx_hash(tx_hash):
+        return False
+    # Missing/invalid status is not evidence of a reverted payment.
+    if type(receipt.get("status")) is not int or receipt["status"] not in (0, 1):
+        return False
+    return receipt_confirmations(client, receipt) >= config.confirmations
 
 
 def wait_for_receipt(
@@ -887,15 +1015,22 @@ def wait_for_receipt(
     hashes = list(dict.fromkeys(tx_hashes))
     deadline = time.monotonic() + timeout
 
-    while not STOP.is_set() and time.monotonic() < deadline:
+    first = True
+    while not STOP.is_set() and (first or time.monotonic() < deadline):
+        first = False
         for tx_hash in reversed(hashes):
+            if STOP.is_set():
+                return None, None
             try:
                 receipt = get_receipt(client, tx_hash)
-                if receipt and receipt_confirmations(client, receipt) >= config.confirmations:
+                if receipt and receipt_is_settled(client, tx_hash, receipt, config):
                     return tx_hash, receipt
             except Exception as exc:
-                logger.warning("Receipt poll failed for %s: %s", tx_hash, exc)
-        interruptible_sleep(config.receipt_poll)
+                logger.warning("Receipt poll failed for %s: %s", tx_hash, error_description(exc))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        interruptible_sleep(min(config.receipt_poll, remaining))
     return None, None
 
 
@@ -926,7 +1061,7 @@ def broadcast_signed(
         except Exception as exc:
             last_error = exc
             message = str(exc).lower()
-            if "already known" in message or "known transaction" in message or "already imported" in message:
+            if re.search(r"\b(?:already known|known transaction|already imported)\b", message) and not re.search(r"\b(?:not known|not already known|unknown transaction)\b", message):
                 return expected_hash
             # A timeout may happen after RPC accepted the tx. Check by deterministic hash.
             try:
@@ -973,10 +1108,10 @@ def find_known_receipt(
     for tx_hash in reversed(list(dict.fromkeys(tx_hashes))):
         try:
             receipt = get_receipt(client, tx_hash)
-            if receipt and receipt_confirmations(client, receipt) >= config.confirmations:
+            if receipt and receipt_is_settled(client, tx_hash, receipt, config):
                 return tx_hash, receipt
         except Exception as exc:
-            logger.warning("Recovery receipt check failed for %s: %s", tx_hash, exc)
+            logger.warning("Recovery receipt check failed for %s: %s", tx_hash, error_description(exc))
     return None, None
 
 
@@ -984,10 +1119,9 @@ def send_payment(
     payment: Payment,
     config: Config,
     resume_info: Optional[ResumeInfo] = None,
+    minimum_nonce: Optional[int] = None,
 ) -> Outcome:
     started = time.monotonic()
-    client = web3(config)
-
     # Serializing by source address eliminates local nonce races and balance races.
     with address_lock(payment.from_address):
         if STOP.is_set():
@@ -1001,6 +1135,7 @@ def send_payment(
         nonce: Optional[int] = None
         tx_hashes: list[str] = list(resume_info.tx_hashes) if resume_info else []
         try:
+            client = web3(config)
             if resume_info and not payment_matches_resume(payment, resume_info, config):
                 return make_outcome(
                     payment, started, ok=False, state="failed",
@@ -1046,10 +1181,10 @@ def send_payment(
                         nonce=nonce, tx_hash=tx_hashes[-1] if tx_hashes else None, tx_hashes=tuple(tx_hashes),
                     )
 
-                if resume_info.last_fees is None:
+                if not tx_hashes or resume_info.last_fees is None or resume_info.last_gas is None:
                     return make_outcome(
                         payment, started, ok=False, state="unknown",
-                        reason="cannot_replace_unresolved_attempt_without_journaled_fees",
+                        reason="cannot_replace_unresolved_attempt_without_journaled_hash_fees_and_gas",
                         nonce=nonce, tx_hash=tx_hashes[-1] if tx_hashes else None, tx_hashes=tuple(tx_hashes),
                     )
 
@@ -1060,6 +1195,11 @@ def send_payment(
                 gas_limit = resume_info.last_gas
             else:
                 nonce = int(client.eth.get_transaction_count(payment.from_address, "pending"))
+                if minimum_nonce is not None and nonce < minimum_nonce:
+                    mark_source_blocked(payment.from_address)
+                    return make_outcome(payment, started, ok=False, state="failed",
+                                        reason="rpc_pending_nonce_below_previously_settled_nonce",
+                                        nonce=nonce)
                 fees = initial_fees(client, config)
                 first_replacement_index = 0
                 bump_before_first = False
@@ -1089,9 +1229,9 @@ def send_payment(
                 tx = build_transaction(client, payment, nonce, fees, config, gas_limit)
                 gas_limit = int(tx["gas"])
 
-                # Use latest balance here. "pending" balance may already subtract the
-                # transaction being replaced and can falsely report insufficient funds.
-                balance = int(client.eth.get_balance(payment.from_address, "latest"))
+                # Use pending balance for fresh sends to account for queued spending.
+                # A replacement uses latest balance to avoid double-counting itself.
+                balance = int(client.eth.get_balance(payment.from_address, "latest" if tx_hashes else "pending"))
                 required = maximum_cost(tx)
                 if balance < required:
                     return make_outcome(
@@ -1107,6 +1247,20 @@ def send_payment(
                         reason="transaction_built_not_broadcast", nonce=nonce, dry_run_tx=jsonable(tx),
                     )
 
+                if STOP.is_set():
+                    raise InterruptedError("shutdown requested")
+                if tx_hashes:
+                    found_hash, receipt = find_known_receipt(client, tx_hashes, config)
+                    if receipt:
+                        status = receipt["status"]
+                        return make_outcome(payment, started, ok=status == 1,
+                                            state="confirmed" if status == 1 else "reverted",
+                                            reason="receipt_found_before_replacement", nonce=nonce,
+                                            tx_hash=found_hash, tx_hashes=tuple(tx_hashes), receipt=receipt)
+                    if nonce_consumed(client, payment.from_address, nonce):
+                        return make_outcome(payment, started, ok=False, state="unknown",
+                                            reason="nonce_consumed_before_replacement", nonce=nonce,
+                                            tx_hash=tx_hashes[-1], tx_hashes=tuple(tx_hashes))
                 signed = client.eth.account.sign_transaction(tx, payment.private_key)
                 raw = raw_transaction(signed)
                 expected_hash = normalize_tx_hash(Web3.keccak(raw))
@@ -1126,6 +1280,8 @@ def send_payment(
                         fees=fees, gas=int(tx["gas"]), replacement_index=replacement_index,
                         detail="rpc_acknowledged_or_transaction_known",
                     )
+                except JournalError:
+                    raise
                 except Exception as exc:
                     message = str(exc).lower()
                     found_hash, receipt = find_known_receipt(client, tx_hashes, config)
@@ -1158,7 +1314,7 @@ def send_payment(
                     # is unresolved. Do not advance to another fee/nonce automatically.
                     return make_outcome(
                         payment, started, ok=False, state="unknown",
-                        reason=f"broadcast_uncertain: {type(exc).__name__}: {exc}",
+                        reason=f"broadcast_uncertain: {error_description(exc)}",
                         nonce=nonce, tx_hash=expected_hash, tx_hashes=tuple(tx_hashes),
                     )
 
@@ -1212,6 +1368,8 @@ def send_payment(
                 nonce=nonce, tx_hash=tx_hashes[-1] if tx_hashes else None, tx_hashes=tuple(tx_hashes),
             )
 
+        except JournalError:
+            raise
         except InterruptedError:
             return make_outcome(
                 payment, started, ok=False, state="pending" if tx_hashes else "stopped",
@@ -1219,10 +1377,10 @@ def send_payment(
                 nonce=nonce, tx_hash=tx_hashes[-1] if tx_hashes else None, tx_hashes=tuple(tx_hashes),
             )
         except Exception as exc:
-            logger.exception("%s | payment failed: %s", short(payment.from_address), exc)
+            logger.error("%s | payment failed: %s", short(payment.from_address), error_description(exc))
             return make_outcome(
-                payment, started, ok=False, state="failed" if not tx_hashes else "unknown",
-                reason=f"{type(exc).__name__}: {exc}", nonce=nonce,
+                payment, started, ok=False, state="unknown" if tx_hashes or (resume_info and resume_class(resume_info) == "unresolved") else "failed",
+                reason=error_description(exc), nonce=nonce,
                 tx_hash=tx_hashes[-1] if tx_hashes else None, tx_hashes=tuple(tx_hashes),
             )
 
@@ -1239,6 +1397,7 @@ def run_source_batch(
 ) -> list[Outcome]:
     """Process one source in input order; different sources may run concurrently."""
     outcomes: list[Outcome] = []
+    minimum_nonce: Optional[int] = None
     for payment in source_payments:
         if STOP.is_set():
             outcome = make_outcome(
@@ -1247,23 +1406,24 @@ def run_source_batch(
             )
         else:
             try:
-                outcome = send_payment(payment, config, resume_map.get(payment.payment_id))
+                outcome = send_payment(payment, config, resume_map.get(payment.payment_id), minimum_nonce)
+            except JournalError:
+                raise
             except Exception as exc:
                 # An unexpected worker error can happen after a successful RPC
                 # broadcast. Without proof of non-broadcast, fail closed.
-                logger.exception("Unexpected error sending %s: %s", payment.payment_id, exc)
+                logger.error("Unexpected error sending payment index=%s: %s", payment.source_index, error_description(exc))
                 outcome = make_outcome(
                     payment, time.monotonic(), ok=False, state="unknown",
-                    reason=f"unexpected_sender_error: {type(exc).__name__}: {exc}",
+                    reason=f"unexpected_sender_error: {error_description(exc)}",
                 )
 
         # Persist each outcome before allowing the next payment of this source
-        # to advance its nonce; never keep a whole batch's results in memory.
-        append_jsonl(
-            Path(config.journal_file),
-            {"record_type": "outcome", "chain_id": config.chain_id, **asdict(outcome)},
-        )
+        # to advance its nonce; do not defer persistence until the batch ends.
+        persist_outcome(config, outcome)
         outcomes.append(outcome)
+        if outcome.state in {"confirmed", "reverted"} and outcome.nonce is not None:
+            minimum_nonce = max(minimum_nonce or 0, outcome.nonce + 1)
         if outcome.state in {"pending", "unknown"}:
             mark_source_blocked(payment.from_address)
     return outcomes
@@ -1272,7 +1432,8 @@ def run_source_batch(
 def run(payments: list[Payment], config: Config) -> dict[str, Any]:
     # Lock before reading resume state: concurrent runs must never choose a nonce
     # from the same journal based on a stale snapshot.
-    with journal_run_lock(Path(config.journal_file)):
+    config.validate()
+    with journal_run_lock(Path(config.journal_file).resolve()):
         return _run_locked(payments, config)
 
 
@@ -1282,6 +1443,10 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
     skipped_unresolved = 0
     resume_map: dict[str, ResumeInfo] = {}
 
+    with BLOCKED_SOURCES_GUARD:
+        BLOCKED_SOURCES.clear()
+    if not config.resume and not config.dry_run and journal_path.exists() and journal_path.stat().st_size:
+        raise SafeError("--no-resume requires a new or empty journal for real sends")
     if config.resume:
         resume_index = load_resume_index(journal_path)
         # A journal belongs to exactly one chain. Reusing it for another chain
@@ -1291,7 +1456,7 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
             if info.chain_id is not None and info.chain_id != config.chain_id
         }
         if other_chains:
-            raise ValueError(
+            raise SafeError(
                 f"Journal belongs to chain(s) {sorted(other_chains)}, not CHAIN_ID={config.chain_id}"
             )
 
@@ -1299,19 +1464,22 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
         # in the current wallets file. Fail closed instead of moving its sender's
         # nonce forward. Also require recovery attempts to precede new payments.
         indexed_by_id = {payment.payment_id: payment for payment in payments}
-        active_sources = {payment.from_address.lower() for payment in payments}
+        active_groups: dict[str, list[Payment]] = {}
+        for payment in sorted(payments, key=lambda p: p.source_index):
+            active_groups.setdefault(payment.from_address.lower(), []).append(payment)
+        active_sources = set(active_groups)
         unresolved_by_source: dict[str, list[ResumeInfo]] = {}
         for info in resume_index.values():
             if resume_class(info) != "unresolved":
                 continue
             if not info.from_address or info.chain_id is None:
-                raise ValueError(
+                raise SafeError(
                     f"Unresolved journal payment {info.payment_id!r} lacks chain/source identity"
                 )
             source = info.from_address.lower()
             if source in active_sources:
                 if info.payment_id not in indexed_by_id:
-                    raise ValueError(
+                    raise SafeError(
                         f"Unresolved previous payment {info.payment_id!r} from {info.from_address} "
                         "is absent from wallets file; restore it before sending from that source"
                     )
@@ -1319,23 +1487,22 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
 
         for source, infos in unresolved_by_source.items():
             source_payments = [
-                p for p in payments
-                if p.from_address.lower() == source
-                and (p.payment_id not in resume_index
+                p for p in active_groups[source]
+                if (p.payment_id not in resume_index
                      or resume_class(resume_index[p.payment_id]) != "completed")
             ]
             unresolved_ids = {info.payment_id for info in infos}
             leading_ids = {p.payment_id for p in source_payments[:len(unresolved_ids)]}
             if leading_ids != unresolved_ids:
-                raise ValueError(
+                raise SafeError(
                     f"Unresolved payments from {source} must appear before new payments "
                     "from that address in wallets file"
                 )
             if len(infos) > 1:
                 ordered = [p.payment_id for p in source_payments if p.payment_id in unresolved_ids]
                 expected = [info.payment_id for info in sorted(infos, key=lambda i: (i.nonce is None, i.nonce or 0))]
-                if ordered != expected or any(info.nonce is None for info in infos):
-                    raise ValueError(
+                if ordered != expected or any(info.nonce is None for info in infos) or len({info.nonce for info in infos}) != len(infos):
+                    raise SafeError(
                         f"Multiple unresolved payments from {source} need manual nonce/order review"
                     )
 
@@ -1346,7 +1513,7 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
                 runnable.append(payment)
                 continue
             if not payment_matches_resume(payment, info, config):
-                raise ValueError(
+                raise SafeError(
                     f"Payment ID {payment.payment_id!r} already exists in journal with different "
                     "from/to/value data; use a new external id or a different journal"
                 )
@@ -1377,6 +1544,7 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
 
     total_planned = len(payments)
     counters: dict[str, int] = {}
+    dry_run_outcomes: list[dict[str, Any]] = []
     started = time.monotonic()
 
     if total_planned == 0:
@@ -1384,7 +1552,7 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
         summary = {
             "total": 0, "submitted": 0, "duration_seconds": 0.0, "states": {},
             "skipped_completed": skipped_completed, "skipped_unresolved": skipped_unresolved,
-            "journal_file": str(journal_path), "stopped": STOP.is_set(), "timestamp": time.time(),
+            "journal_file": str(journal_path), "dry_run": config.dry_run, "stopped": STOP.is_set(), "timestamp": time.time(),
         }
         with SUMMARY_LOCK:
             atomic_write_json(Path(config.summary_file), summary)
@@ -1431,13 +1599,15 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
                     for payment in source_payments
                 ]
                 for outcome in outcomes:
-                    append_jsonl(journal_path, {"record_type": "outcome", "chain_id": config.chain_id, **asdict(outcome)})
+                    persist_outcome(config, outcome)
             else:
                 # Journal I/O failure in a worker is fatal. Do not fabricate
                 # "failed" outcomes that could hide previously signed attempts.
                 outcomes = future.result()
 
             for outcome in outcomes:
+                if config.dry_run:
+                    dry_run_outcomes.append(asdict(outcome))
                 completed += 1
                 counters[outcome.state] = counters.get(outcome.state, 0) + 1
                 elapsed = time.monotonic() - started
@@ -1465,12 +1635,15 @@ def _run_locked(payments: list[Payment], config: Config) -> dict[str, Any]:
         "skipped_completed": skipped_completed,
         "skipped_unresolved": skipped_unresolved,
         "journal_file": str(journal_path),
+        "dry_run": config.dry_run,
         "stopped": STOP.is_set(),
         "timestamp": time.time(),
     }
+    if config.dry_run:
+        summary["outcomes"] = dry_run_outcomes
     with SUMMARY_LOCK:
         atomic_write_json(Path(config.summary_file), summary)
-    logger.info("Finished | %s", summary)
+    logger.info("Finished | %s", {k: v for k, v in summary.items() if k != "outcomes"})
     return summary
 
 
@@ -1486,7 +1659,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--summary", help="Run summary JSON file")
     parser.add_argument("--workers", type=int, help="Maximum worker count")
     parser.add_argument("--dry-run", action="store_true", help="Build and validate without broadcasting")
-    parser.add_argument("--no-resume", action="store_true", help="Ignore journal resume protection")
+    parser.add_argument("--no-resume", action="store_true", help="Start without resume; real sends require a new or empty journal")
     parser.add_argument(
         "--retry-unresolved",
         action="store_true",
@@ -1518,8 +1691,7 @@ def apply_args(config: Config, args: argparse.Namespace) -> Config:
 
 
 def shutdown_handler(signum: int, _frame: Any) -> None:
-    logger.warning("Signal %s received; stopping safely", signum)
-    STOP.set()
+    STOP.set()  # Avoid logging locks inside a signal handler.
 
 
 def install_signal_handlers() -> None:
@@ -1535,8 +1707,8 @@ def main() -> int:
     try:
         config.validate()
         logging.getLogger().setLevel(getattr(logging, config.log_level, logging.INFO))
-        verify_connection(config)
         payments = load_payments(config)
+        verify_connection(config)
         if not payments:
             logger.error("No valid payments loaded")
             return 2
@@ -1549,7 +1721,7 @@ def main() -> int:
         logger.warning("Interrupted")
         return 130
     except Exception as exc:
-        logger.exception("Fatal error: %s", exc)
+        logger.error("Fatal error: %s", error_description(exc))
         return 2
 
 
